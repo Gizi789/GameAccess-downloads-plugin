@@ -17,6 +17,7 @@ const { USER_AGENT, hoster, optionsFor, assertFileHeaders, createResolver } = re
 const { rankOptions, isTorrent } = require('./source-ranking');
 const { createSeedLookup } = require('./seeds');
 const { languageOf, errorBody } = require('./messages');
+const { mountPluginUi } = require('./plugin-ui');
 const seedLookup = createSeedLookup();
 
 log.transports.file.level = 'info';
@@ -151,7 +152,7 @@ async function getJSONFromSource(url) {
     throw new Error("Ruta o URL no válida");
 }
 
-ipcMain.handle('add-source', async (event, url) => {
+async function addSource(url) {
     if (!url || typeof url !== 'string') throw new Error("URL inválida");
     if (SOURCE_URLS.includes(url)) throw new Error("La fuente ya existe");
 
@@ -164,9 +165,9 @@ ipcMain.handle('add-source', async (event, url) => {
     markSourceDirty('feed added');
     syncSources(); // Trigger async sync
     return SOURCE_URLS;
-});
+}
 
-ipcMain.handle('remove-source', async (event, url) => {
+function removeSource(url) {
     SOURCE_URLS = SOURCE_URLS.filter(u => u !== url);
     saveConfig(SOURCE_URLS);
     titleIndex.clear();
@@ -174,7 +175,21 @@ ipcMain.handle('remove-source', async (event, url) => {
     markSourceDirty('feed removed');
     syncSources(); // Resync everything
     return SOURCE_URLS;
-});
+}
+
+// A list chosen in Game Access arrives as text: it is kept in the plugin's data folder and used like any local list.
+async function addSourceFile(name, content) {
+    const folder = path.join(app.getPath('userData'), 'source-files');
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, name);
+    fs.writeFileSync(file, content, 'utf8');
+    if (!SOURCE_URLS.includes(file)) await addSource(file);
+    else { markSourceDirty('feed updated'); syncSources(); }
+    return SOURCE_URLS;
+}
+
+ipcMain.handle('add-source', (event, url) => addSource(url));
+ipcMain.handle('remove-source', (event, url) => removeSource(url));
 
 function getPluginDir() {
     const appData = process.env.APPDATA || (process.platform === 'darwin' ? path.join(process.env.HOME, 'Library', 'Application Support') : path.join(process.env.HOME, '.local', 'share'));
@@ -461,7 +476,7 @@ async function startApiServer() {
         res.json({ id: 'ga-torrent-provider', instanceId, pid: process.pid, revision: sourceState.revision + "-" + cachedProfileRevision,
             dirty: sourceState.dirty, syncing: isSyncing, updatedAt: sourceState.updatedAt,
             sourceCount: cachedDownloads.length || sourceState.entries.size, windowOpen: Boolean(mainWindow && !mainWindow.isDestroyed()),
-            capabilities: ['health', 'source-index', 'titles', 'bulk_check', 'execution-profile', 'sources', 'prepare', 'download', 'resolve'] });
+            capabilities: ['health', 'ui', 'source-index', 'titles', 'bulk_check', 'execution-profile', 'sources', 'prepare', 'download', 'resolve'] });
     });
     expressApp.get('/api/source-index', (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
@@ -475,6 +490,10 @@ async function startApiServer() {
     });
     resolver = createResolver({ http: axios, websiteToken, log });
     const findOption = id => downloadOptions.get(id);
+    mountPluginUi(expressApp, {
+        sources: () => SOURCE_URLS, syncing: () => isSyncing, downloadCount: () => cachedDownloads.length || sourceState.entries.size,
+        addSource, addSourceFile, removeSource, search: searchDownloads, link: resolveLink,
+    }, languageOf);
 
     expressApp.post('/api/bulk_check', (req, res) => {
         const results = {};
@@ -579,11 +598,11 @@ let manifestPath;
 let resolver;
 
 
-ipcMain.handle('search-games', async (event, query) => {
+function searchDownloads(query) {
     if (!query) return [];
     const q = query.toLowerCase().trim();
     let scored = [];
-    
+
     for (const item of cachedDownloads) {
         const titleLow = (item.raw_title || '').toLowerCase();
         if (titleLow.includes(q)) {
@@ -592,7 +611,7 @@ ipcMain.handle('search-games', async (event, query) => {
             scored.push({ score, item });
         }
     }
-    
+
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, 50).map(s => ({
         title: s.item.raw_title,
@@ -601,23 +620,21 @@ ipcMain.handle('search-games', async (event, query) => {
         score: s.score,
         source: s.item.source_url || s.item.source_name || 'Desconocido'
     }));
-});
+}
 
-ipcMain.handle('resolve-link', async (event, uri) => {
+async function resolveLink(uri) {
     if (!resolver) throw new Error("Resolver not ready");
+    let file;
     try {
-        let file;
-        try {
-            file = await resolver.prepare(uri);
-        } catch (err) {
-            file = { url: uri, mode: 'browser' };
-        }
-        
-        return file.url;
-    } catch (e) {
-        throw new Error(e.message);
+        file = await resolver.prepare(uri);
+    } catch (err) {
+        file = { url: uri, mode: 'browser' };
     }
-});
+    return file.url;
+}
+
+ipcMain.handle('search-games', (event, query) => searchDownloads(query));
+ipcMain.handle('resolve-link', (event, uri) => resolveLink(uri));
 
 async function openWindow() {
     const win = new BrowserWindow({
