@@ -18,6 +18,7 @@ const { rankOptions, isTorrent } = require('./source-ranking');
 const { createSeedLookup } = require('./seeds');
 const { languageOf, errorBody } = require('./messages');
 const { mountPluginUi } = require('./plugin-ui');
+const { analyzeTorrent } = require('./torrent-files');
 const seedLookup = createSeedLookup();
 
 log.transports.file.level = 'info';
@@ -492,7 +493,7 @@ async function startApiServer() {
     const findOption = id => downloadOptions.get(id);
     mountPluginUi(expressApp, {
         sources: () => SOURCE_URLS, syncing: () => isSyncing, downloadCount: () => cachedDownloads.length || sourceState.entries.size,
-        addSource, addSourceFile, removeSource, search: searchDownloads, link: resolveLink,
+        addSource, addSourceFile, removeSource, search: searchDownloads, link: resolveLink, files: torrentFiles,
     }, languageOf);
 
     expressApp.post('/api/bulk_check', (req, res) => {
@@ -620,6 +621,26 @@ function searchDownloads(query) {
         score: s.score,
         source: s.item.source_url || s.item.source_name || 'Desconocido'
     }));
+}
+
+// The files inside a torrent the sources list (never any other address), read on this PC (torrent-files.js).
+const torrentAnswers = new Map();
+async function torrentFiles(uri, lang) {
+    const known = cachedDownloads.some(item => (item.uris || [item.uri]).includes(uri));
+    if (!known || !isTorrent({ uri })) throw new Error(errorBody(lang, 'sourceUnavailable').error);
+    const hit = torrentAnswers.get(uri);
+    if (hit) return hit;
+    try {
+        log.info('[Files] Reading torrent file list; ' + (uri.startsWith('magnet:') ? 'magnet' : 'torrent file'));
+        const answer = await analyzeTorrent(uri, { http: axios });
+        log.info('[Files] Torrent lists ' + answer.count + ' files, ' + answer.total + ' bytes');
+        torrentAnswers.set(uri, answer);
+        if (torrentAnswers.size > 200) torrentAnswers.delete(torrentAnswers.keys().next().value);
+        return answer;
+    } catch (error) {
+        log.warn('[Files] Torrent file list failed: ' + (error.code || '') + ' ' + error.message);
+        throw new Error(error.code ? errorBody(lang, error.code).error : error.message);
+    }
 }
 
 async function resolveLink(uri) {

@@ -39,6 +39,7 @@
             "source-state.js",
             "source-ranking.js",
             "seeds.js",
+            "torrent-files.js",
             "messages.js",
             "gofile.js",
             "instance.js",

@@ -11,6 +11,7 @@ function fakePlugin() {
     removeSource: async address => { sources.splice(sources.indexOf(address), 1); },
     search: async query => [{ title: 'Game ' + query, url: 'magnet:?x', size: '1 GB', source: 'https://a.test/list.json' }],
     link: async address => address + '#file',
+    files: async (address, lang) => { if (address !== 'magnet:?x') throw new Error(lang === 'en' ? 'No peer answered' : 'Ningun par respondio'); return { name: 'G', files: [{ path: 'G/a.bin', size: 5 }], total: 5, count: 1, infoHash: 'h' }; },
   };
 }
 
@@ -49,8 +50,17 @@ test('sources are listed, added by address, added from a file and removed', asyn
 
 test('search answers the form shape and a link resolves', async () => {
   const { results } = await (await fetch(base + '/api/manage/search?q=zelda')).json();
-  expect(results).toEqual([{ title: 'Game zelda', link: 'magnet:?x', meta: '1 GB · list' }]);
+  expect(results).toEqual([{ title: 'Game zelda', link: 'magnet:?x', meta: '1 GB · list', files: true }]);
   expect((await (await fetch(base + '/api/manage/link?url=abc')).json()).url).toBe('abc#file');
+});
+
+test('a torrent result lists its files, and a failure comes back as text in the language asked for', async () => {
+  expect(describeUi('en').sections[1].filesPath).toBe('/api/manage/files');
+  const answer = await (await fetch(base + '/api/manage/files?url=' + encodeURIComponent('magnet:?x'))).json();
+  expect(answer).toEqual({ name: 'G', files: [{ path: 'G/a.bin', size: 5 }], total: 5, count: 1 });
+  const failed = await fetch(base + '/api/manage/files?lang=en&url=' + encodeURIComponent('magnet:?y'));
+  expect(failed.status).toBe(422);
+  expect((await failed.json()).error).toBe('No peer answered');
 });
 
 test('a web page cannot change the sources', async () => {
