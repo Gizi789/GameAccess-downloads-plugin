@@ -26,6 +26,12 @@ For each game the plugin returns sources in this order:
 2. Torrents with the most seeds first.
 3. Everything else, torrents before direct links.
 
+## Version 2 (script plugin)
+
+`script/` holds the plugin as two files, `manifest.json` and `provider.js`, that Game Access runs itself: no program and no local
+server. It needs a Game Access newer than 0.34. The release zip is those two files. It reads https lists only; local list
+files, the search of its own and the torrent file list of 1.x are not in it. The rest of this file describes 1.x.
+
 ## Install
 
 Easiest: open the [install page](https://gizi789.github.io/GameAccess-downloads-plugin/) and press

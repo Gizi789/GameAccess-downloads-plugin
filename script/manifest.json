@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "id": "ga-torrent-provider",
+  "name": "Source Manager",
+  "version": "2.0.0",
+  "type": "source_provider",
+  "script": "provider.js",
+  "description": {
+    "es": "Lee las listas de descarga que agregues y ofrece sus enlaces en cada juego.",
+    "en": "Reads the download lists you add and offers their links for each game."
+  },
+  "homepage": "https://gizi789.github.io/GameAccess-downloads-plugin/",
+  "hosts": [
+    "pixeldrain.com",
+    "gofile.io",
+    "*.gofile.io",
+    "mediafire.com",
+    "www.mediafire.com",
+    "qiwi.gg",
+    "*.qiwi.gg",
+    "krakenfiles.com",
+    "*.krakenfiles.com",
+    "1fichier.com",
+    "*.1fichier.com",
+    "buzzheavier.com",
+    "bzzhr.to",
+    "megaup.net",
+    "*.megaup.net",
+    "filemoon.sx",
+    "datanodes.to",
+    "*.datanodes.to",
+    "datanodes.com",
+    "*.datanodes.com"
+  ],
+  "refreshMinutes": 30,
+  "settings": [
+    {
+      "id": "lists",
+      "title": {
+        "es": "Listas de descarga",
+        "en": "Download lists"
+      },
+      "hint": {
+        "es": "Direcciones https de listas en formato JSON.",
+        "en": "Https addresses of lists in JSON format."
+      },
+      "default": [
+        "https://hydralinks.cloud/sources/steamrip.json",
+        "https://hydralinks.cloud/sources/onlinefix.json",
+        "https://wkeynhk.online/steamgg.json",
+        "https://hydralinks.cloud/sources/gog.json",
+        "https://stupidlysimpletextshare.quest/77ae94fb09/pcgames.json",
+        "https://raw.githubusercontent.com/blaidq-a/rutracker-only-portable/refs/heads/main/source.json",
+        "https://raw.githubusercontent.com/Merabet4mine/merabet4mine.github.io/refs/heads/master/assets/skidrow.json",
+        "https://wkeynhk.online/rutor.json",
+        "https://davidkazumisource.com/fontekazumi.json"
+      ],
+      "grantsHosts": true
+    }
+  ]
+}
