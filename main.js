@@ -19,6 +19,9 @@ const { createSeedLookup } = require('./seeds');
 const { languageOf, errorBody } = require('./messages');
 const { mountPluginUi } = require('./plugin-ui');
 const { analyzeTorrent } = require('./torrent-files');
+const { readFeedCache, writeFeedCache } = require('./feed-cache');
+const { feedItems, withDeadline } = require('./feed-loader');
+const LIST_DEADLINE_MS = 60000;
 const seedLookup = createSeedLookup();
 
 log.transports.file.level = 'info';
@@ -99,8 +102,9 @@ ipcMain.handle('dialog-open-file', async () => {
     return filePaths;
 });
 
-const fetchJsonViaWindow = (url) => {
+const fetchJsonViaWindow = (url, signal) => {
     return new Promise((resolve, reject) => {
+        if (signal.aborted) return reject(new Error('Lista abortada.'));
         const win = new BrowserWindow({
             show: false,
             webPreferences: {
@@ -109,43 +113,46 @@ const fetchJsonViaWindow = (url) => {
             }
         });
 
-        let timeout = setTimeout(() => {
-            win.destroy();
-            reject(new Error("Timeout esperando al servidor (o Cloudflare bloqueando)."));
-        }, 15000);
+        const finish = (done, value) => {
+            clearTimeout(timeout);
+            signal.removeEventListener('abort', onAbort);
+            if (!win.isDestroyed()) win.destroy();
+            done(value);
+        };
+        const onAbort = () => finish(reject, new Error('Lista abortada.'));
+        const timeout = setTimeout(() => finish(reject, new Error("Timeout esperando al servidor (o Cloudflare bloqueando).")), 15000);
+        signal.addEventListener('abort', onAbort, { once: true });
 
         win.webContents.on('did-finish-load', async () => {
             try {
                 const content = await win.webContents.executeJavaScript('document.body.innerText');
                 if (content && (content.trim().startsWith('{') || content.trim().startsWith('['))) {
-                    const data = JSON.parse(content);
-                    clearTimeout(timeout);
-                    win.destroy();
-                    resolve(data);
+                    finish(resolve, JSON.parse(content));
                 }
             } catch(e) {
                 // Ignore, might be cloudflare challenging
             }
         });
 
-        win.loadURL(url);
+        // A failed navigation ends with the timeout above: a challenge page may still redirect to the list.
+        win.loadURL(url).catch(() => {});
     });
 };
 
-async function getJSONFromSource(url) {
+async function getJSONFromSource(url, signal) {
     if (fs.existsSync(url)) {
         return JSON.parse(fs.readFileSync(url, 'utf8'));
     }
     if (url.startsWith('http')) {
         try {
             // First try simple axios
-            const resp = await axios.get(url, { timeout: 8000, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } });
+            const resp = await axios.get(url, { signal, timeout: 8000, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } });
             return resp.data;
         } catch (err) {
             // If it fails with 403 or timeout, use BrowserWindow
-            if (err.response && err.response.status === 403 || err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT') {
+            if (!signal.aborted && (err.response && err.response.status === 403 || err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT')) {
                 log.info(`Axios failed for ${url}, trying BrowserWindow bypass...`);
-                return await fetchJsonViaWindow(url);
+                return await fetchJsonViaWindow(url, signal);
             }
             throw err;
         }
@@ -153,12 +160,56 @@ async function getJSONFromSource(url) {
     throw new Error("Ruta o URL no válida");
 }
 
+// Every list has a total time limit: axios only measures silence, so a server that trickles never times out.
+const loadList = url => withDeadline(signal => getJSONFromSource(url, signal), LIST_DEADLINE_MS);
+
+const feedCacheDir = () => path.join(app.getPath('userData'), 'source-cache');
+
+function publishDownloads(allDownloads) {
+    cachedDownloads = allDownloads;
+    const nextDownloadOptions = new Map();
+    for (const item of allDownloads) {
+        for (const raw of item.uris || [item.uri]) {
+            if (typeof raw !== 'string') continue;
+            const uri = raw.trim();
+            if (!uri) continue;
+            const id = crypto.createHash('sha256').update(uri).digest('hex');
+            if (!nextDownloadOptions.has(id)) {
+                nextDownloadOptions.set(id, { ...item, uri, id });
+            }
+        }
+    }
+    downloadOptions = nextDownloadOptions;
+    const { cleanTitle } = require('./matcher');
+    const newIndex = new Map();
+    for (const item of allDownloads) {
+        const clean = cleanTitle(item.raw_title);
+        newIndex.set(clean, (newIndex.get(clean) || 0) + 1);
+    }
+    titleIndex = newIndex;
+}
+
+// The last valid copy of each list answers from the start, while the lists are read again.
+function loadSavedLists() {
+    const saved = [];
+    for (const url of SOURCE_URLS) {
+        try {
+            const data = fs.existsSync(url) ? JSON.parse(fs.readFileSync(url, 'utf8')) : readFeedCache(feedCacheDir(), url);
+            if (data) saved.push(...feedItems(data, url));
+        } catch (error) {
+            log.warn('[Sources] Saved copy unreadable: ' + url + '; ' + error.message);
+        }
+    }
+    publishDownloads(saved);
+    log.info('[Sources] Saved lists ready; items=' + saved.length);
+}
+
 async function addSource(url) {
     if (!url || typeof url !== 'string') throw new Error("URL inválida");
     if (SOURCE_URLS.includes(url)) throw new Error("La fuente ya existe");
 
     // Quick validate
-    const data = await getJSONFromSource(url);
+    const data = await loadList(url);
     if (!data) throw new Error("El JSON devolvió una respuesta vacía");
 
     SOURCE_URLS.push(url);
@@ -171,8 +222,7 @@ async function addSource(url) {
 function removeSource(url) {
     SOURCE_URLS = SOURCE_URLS.filter(u => u !== url);
     saveConfig(SOURCE_URLS);
-    titleIndex.clear();
-    cachedDownloads = [];
+    loadSavedLists();
     markSourceDirty('feed removed');
     syncSources(); // Resync everything
     return SOURCE_URLS;
@@ -249,46 +299,20 @@ async function syncSources() {
         try {
             log.info(`Descargando: ${url}`);
             let rawData;
-            const { readFeedCache, writeFeedCache } = require('./feed-cache');
-            const cacheDir = path.join(app.getPath('userData'), 'source-cache');
+            const cacheDir = feedCacheDir();
             try {
-                rawData = await getJSONFromSource(url);
+                rawData = await loadList(url);
                 if (!rawData || typeof rawData !== 'object') throw new Error('La fuente no devolvió un catálogo JSON.');
                 writeFeedCache(cacheDir, url, rawData);
             } catch (error) {
                 failedSources++;
+                log.warn('[Sources] Defective list aborted: ' + url + '; ' + error.message);
                 rawData = readFeedCache(cacheDir, url);
                 if (!rawData) { error.countedFeedFailure = true; throw error; }
                 log.warn('[Sources] Feed refresh failed; retaining last valid plugin cache: ' + url);
             }
 
-            let rawList = [];
-            if (rawData.downloads && Array.isArray(rawData.downloads)) rawList = rawData.downloads;
-            else if (rawData.items && Array.isArray(rawData.items)) rawList = rawData.items;
-            else if (Array.isArray(rawData)) rawList = rawData;
-
-            for (const item of rawList) {
-                const title = item.title || item.name || "";
-                if (!title) continue;
-
-                let uris = item.uris || item.urls || [];
-                if (typeof uris === 'string') uris = [uris];
-                if (!uris.length && item.uri) uris = [item.uri];
-                if (!uris.length && item.url) uris = [item.url];
-
-                const validUris = uris.filter(u => typeof u === 'string' && u.trim() !== '');
-                if (!validUris.length) continue;
-
-                allDownloads.push({
-                    raw_title: title.trim(),
-                    uri: validUris[0],
-                    uris: validUris,
-                    file_size: item.fileSize || item.file_size || item.size || "Desconocido",
-                    upload_date: item.uploadDate || item.date || "",
-                    source_url: url,
-                    source_name: typeof rawData.name === "string" ? rawData.name : path.basename(url).replace(/\.json$/, "")
-                });
-            }
+            allDownloads.push(...feedItems(rawData, url));
         } catch (e) {
             if (!e.countedFeedFailure) failedSources++;
             log.error(`Error sincronizando ${url}:`, e.message);
@@ -303,30 +327,11 @@ async function syncSources() {
     }
     sourceState.accept(allDownloads, failedSources > 0);
     log.info('[Sources] Catalog revision=' + sourceState.revision + '; outdated=' + sourceState.dirty);
-    cachedDownloads = allDownloads;
-    const nextDownloadOptions = new Map();
-    for (const item of allDownloads) {
-        for (const raw of item.uris || [item.uri]) {
-            if (typeof raw !== 'string') continue;
-            const uri = raw.trim();
-            if (!uri) continue;
-            const id = crypto.createHash('sha256').update(uri).digest('hex');
-            if (!nextDownloadOptions.has(id)) {
-                nextDownloadOptions.set(id, { ...item, uri, id });
-            }
-        }
-    }
-    downloadOptions = nextDownloadOptions;
-    const { cleanTitle } = require('./matcher');
-    const newIndex = new Map();
-    for (const item of allDownloads) {
-        const clean = cleanTitle(item.raw_title);
-        newIndex.set(clean, (newIndex.get(clean) || 0) + 1);
-    }
-    titleIndex = newIndex;
+    publishDownloads(allDownloads);
     isSyncing = false;
     clearTimeout(retrySyncTimer);
-    if (failedSources) retrySyncTimer = setTimeout(syncSources, 60000);
+    // Retry soon only when nothing could be read (no network); one defective list waits for the periodic refresh.
+    if (failedSources && failedSources === configuredUrls.length) retrySyncTimer = setTimeout(syncSources, 60000);
     log.info(`Sincronización completa. Fuentes en caché: ${cachedDownloads.length}`);
 }
 
@@ -681,6 +686,7 @@ app.whenReady().then(async () => {
         app.exit(0);
         return;
     }
+    loadSavedLists();
     await startApiServer();
     manifestPath = registerPlugin();
 

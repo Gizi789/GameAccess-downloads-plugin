@@ -36,6 +36,8 @@
             "links.js",
             "matcher.js",
             "feed-cache.js",
+            "feed-loader.js",
+            "plugin-ui.js",
             "source-state.js",
             "source-ranking.js",
             "seeds.js",
